@@ -61,6 +61,19 @@ jobs:
           esac
           mkdir -p "$RUNNER_TEMP/upstream"
           gh release download "$TAG" -R "$UPSTREAM" -D "$RUNNER_TEMP/upstream" -p release.json -p player-notes.md -p SHA256SUMS.txt
+          # The notes for FAF's changelog: a release marked for FAF Develop has them, older releases don't.
+          gh release download "$TAG" -R "$UPSTREAM" -D "$RUNNER_TEMP/upstream" -p faf-notes.json -p faf-notes.md \
+            || echo "::warning::$TAG has no faf-notes.json: FAF's changelog gets no engine notes from this release"
+          # The release's SHA256SUMS.txt lists them; a file that doesn't match it is not published.
+          for f in faf-notes.json faf-notes.md; do
+            [ -f "$RUNNER_TEMP/upstream/$f" ] || continue
+            want=$(grep " \*\?$f\$" "$RUNNER_TEMP/upstream/SHA256SUMS.txt" | cut -d' ' -f1 || true)
+            got=$(sha256sum "$RUNNER_TEMP/upstream/$f" | cut -d' ' -f1)
+            if [ "$want" != "$got" ]; then
+              echo "::error::$f of $TAG doesn't match its SHA256SUMS.txt (${want:-not listed})"
+              exit 1
+            fi
+          done
           python - "$RUNNER_TEMP/upstream/release.json" <<'EOF'
           import json, os, sys
           manifest = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -144,18 +157,24 @@ jobs:
           curl -f -sS -X POST "https://api.faforever.com/exe/upload" \
             -F "modName=$MOD_NAME" -F "apiKey=$API_KEY" -F "file=@$RUNNER_TEMP/out/ForgedAlliance.exe"
 
-      # Records what went out, with the upstream release's player notes. The exe is not attached.
+      # Records what went out, with the upstream release's notes for FAF (its player notes for an older release). The
+      # exe is not attached. FAF's changelog generator reads faf-notes.json from these releases: a short summary under
+      # FAF's changelog categories and the full list.
       - name: Record the release
         if: inputs.upload
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          notes="$RUNNER_TEMP/upstream/faf-notes.md"
+          if [ ! -f "$notes" ]; then notes="$RUNNER_TEMP/upstream/player-notes.md"; fi
           {
             echo "Engine [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) for \`$MOD_NAME\`, built from \`$RELEASE_COMMIT\`."
             echo ""
             echo "ForgedAlliance.exe SHA-256: \`$BUILT_SHA256\`"
             echo ""
-            cat "$RUNNER_TEMP/upstream/player-notes.md" 2>/dev/null || true
+            cat "$notes" 2>/dev/null || true
           } > "$RUNNER_TEMP/notes.md"
+          assets=()
+          if [ -f "$RUNNER_TEMP/upstream/faf-notes.json" ]; then assets=("$RUNNER_TEMP/upstream/faf-notes.json"); fi
           gh release create "${MOD_NAME}_${TAG}_${GITHUB_RUN_NUMBER}" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$TAG on $MOD_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+            --title "$TAG on $MOD_NAME" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"
