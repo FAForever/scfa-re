@@ -79,7 +79,8 @@ jobs:
           for f in faf-notes.json faf-notes.md; do
             [ -f "$RUNNER_TEMP/upstream/$f" ] || continue
             want=$(grep " \*\?$f\$" "$RUNNER_TEMP/upstream/SHA256SUMS.txt" | cut -d' ' -f1 || true)
-            got=$(sha256sum "$RUNNER_TEMP/upstream/$f" | cut -d' ' -f1)
+            # From its input: a name with a backslash, as in RUNNER_TEMP, puts one in front of the sum.
+            got=$(sha256sum < "$RUNNER_TEMP/upstream/$f" | cut -d' ' -f1)
             if [ "$want" != "$got" ]; then
               echo "::error::$f of $TAG doesn't match its SHA256SUMS.txt (${want:-not listed})"
               exit 1
@@ -184,8 +185,11 @@ jobs:
       - name: Name it ForgedAlliance.exe
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          unzip -p "tmp/release/scfa-engine-$VERSION-x64.zip" main_x64.exe > "$RUNNER_TEMP/out/ForgedAlliance.exe"
-          built=$(sha256sum "$RUNNER_TEMP/out/ForgedAlliance.exe" | cut -d' ' -f1)
+          mkdir -p "$RUNNER_TEMP/package"
+          # The runner has no unzip.
+          cmake -E chdir "$RUNNER_TEMP/package" cmake -E tar xf "$GITHUB_WORKSPACE/tmp/release/scfa-engine-$VERSION-x64.zip"
+          cp "$RUNNER_TEMP/package/main_x64.exe" "$RUNNER_TEMP/out/ForgedAlliance.exe"
+          built=$(sha256sum < "$RUNNER_TEMP/out/ForgedAlliance.exe" | cut -d' ' -f1)
           upstream=$(grep ' \*\?main_x64.exe$' "$RUNNER_TEMP/upstream/SHA256SUMS.txt" 2>/dev/null | cut -d' ' -f1 || true)
           echo "BUILT_SHA256=$built" >> "$GITHUB_ENV"
           {
