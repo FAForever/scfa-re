@@ -4,6 +4,6 @@ This repository is FAF's mirror of [Draiget/scfa-re](https://github.com/Draiget/
 
 This branch, `faf-release`, holds only FAF's workflow:
 
-- **[Release to FAF](.github/workflows/faf-release.yml)** (run by hand): takes an upstream release tag and a featured mod (`fafdevelop` or `fafbeta`), checks that the tag is the commit its `release.json` names, builds the 64-bit engine with the toolchain pinned upstream, and uploads it to `https://api.faforever.com/exe/upload` as `ForgedAlliance.exe`. With **Upload to FAF** off it builds and checks only. Rolling back is running it again with the previous tag.
+- **[Release to FAF](.github/workflows/faf-release.yml)** (run by hand): takes an upstream release tag and a featured mod (`fafdevelop` or `fafbeta`), checks that the tag is the commit its `release.json` names, builds the 64-bit engine with the toolchain pinned upstream, and uploads it to `https://api.faforever.com/exe/upload` as `ForgedAlliance.exe`. With **Upload to FAF** off it builds and checks only, and then also takes a commit or branch that is no release yet. Rolling back is running it again with the previous tag.
 
 The upload needs the secret `apiKey` in this repository's `deploy` environment, the same key FA-Binary-Patches' release workflow uses. The exe is never kept as a build artifact or attached to a release here; each upload is recorded as a release of this branch with the upstream release's player notes and the exe's SHA-256.

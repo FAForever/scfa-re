@@ -2,7 +2,7 @@ name: Release to FAF
 
 # Builds the 64-bit engine from a release tag of the upstream repository (Draiget/scfa-re) with the toolchain pinned
 # there, and uploads it to FAF's API as ForgedAlliance.exe for a featured mod. Rolling back is running this again
-# with the previous tag.
+# with the previous tag. With the upload off it also builds a commit or branch that is no release yet, as a trial.
 #
 # The exe is never kept as a build artifact or attached to a release of this repository: players get it only
 # through the FAF client, as with FAForever/FA-Binary-Patches.
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Upstream release tag, for example 2026.12.004"
+        description: "Upstream release tag, for example 2026.12.006 (with the upload off also a commit or branch)"
         required: true
         type: string
       modName:
@@ -39,14 +39,13 @@ env:
   UPSTREAM: Draiget/scfa-re
   TAG: ${{ inputs.tag }}
   MOD_NAME: ${{ inputs.modName }}
-  # As upstream's release workflow (.github/workflows/nightly-release.yml there).
-  LLVM_VERSION: "22.1.7"
-  PYTHON_VERSION: "3.14"
+  UPLOAD: ${{ inputs.upload }}
 
 jobs:
   release:
     environment: deploy
-    runs-on: windows-2022
+    # As upstream's own release build (the row WINDOWS runner of cmake/settings/tools.cmake there).
+    runs-on: windows-2025
     timeout-minutes: 150
     defaults:
       run:
@@ -57,9 +56,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           case "$TAG" in
-            *[!0-9A-Za-z.-]* | "") echo "::error::Not a release tag: '$TAG'"; exit 1 ;;
+            *[!0-9A-Za-z./_-]* | "" | -*) echo "::error::Not a release tag: '$TAG'"; exit 1 ;;
           esac
           mkdir -p "$RUNNER_TEMP/upstream"
+          if [ "$UPLOAD" != true ] && ! gh release view "$TAG" -R "$UPSTREAM" --json tagName > /dev/null 2>&1; then
+            echo "::notice::$TAG is no release: a trial build, nothing is uploaded"
+            {
+              echo "CHECKOUT_REF=$TAG"
+              echo "VERSION=$(date -u +%Y.%m).999-nightly"
+            } >> "$GITHUB_ENV"
+            exit 0
+          fi
+          {
+            echo "CHECKOUT_REF=refs/tags/$TAG"
+            echo "VERSION=$TAG"
+          } >> "$GITHUB_ENV"
           gh release download "$TAG" -R "$UPSTREAM" -D "$RUNNER_TEMP/upstream" -p release.json -p player-notes.md -p SHA256SUMS.txt
           # The notes for FAF's changelog: a release marked for FAF Develop has them, older releases don't.
           gh release download "$TAG" -R "$UPSTREAM" -D "$RUNNER_TEMP/upstream" -p faf-notes.json -p faf-notes.md \
@@ -92,7 +103,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: ${{ env.UPSTREAM }}
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ env.CHECKOUT_REF }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
@@ -100,39 +111,82 @@ jobs:
       - name: Check the tag is the release's commit
         run: |
           head=$(git rev-parse HEAD)
+          if [ -z "${RELEASE_COMMIT:-}" ]; then # a trial: the build reports a tag of its commit as its version
+            echo "RELEASE_COMMIT=$head" >> "$GITHUB_ENV"
+            git tag "$VERSION" HEAD
+            exit 0
+          fi
           if [ "$head" != "$RELEASE_COMMIT" ]; then
             echo "::error::Tag $TAG is at $head, but its release.json names $RELEASE_COMMIT"
             exit 1
           fi
 
+      # The tools in the versions, and with the digests, that the tag names in cmake/settings/tools.cmake, by its own
+      # scripts, as its .github/actions/windows-build does it.
+      - name: Install CMake and Ninja
+        run: >-
+          cmake "-DTOOLS=cmake ninja" "-DFOLDER=$RUNNER_TEMP/build-tools" "-DPATHS=$GITHUB_PATH"
+          "-DVARIABLES=$GITHUB_ENV" -P cmake/ScfaJobTools.cmake
+
+      - name: Read the tag's versions
+        id: tools
+        run: |
+          cmake "-DUSED=cmake ninja" -P cmake/ScfaJobTools.cmake
+          cmake "-DOUTPUTS=$GITHUB_OUTPUT" -P cmake/ScfaTools.cmake
+
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          python-version: ${{ steps.tools.outputs.python }}
 
-      - name: Install LLVM and ninja
-        shell: pwsh
+      - name: Install the Python packages
         run: |
-          $exe = "$env:RUNNER_TEMP/LLVM-$env:LLVM_VERSION-win64.exe"
-          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/LLVM-$env:LLVM_VERSION-win64.exe" -OutFile $exe
-          Start-Process -FilePath $exe -ArgumentList "/S", "/D=C:\llvm-$env:LLVM_VERSION" -Wait
-          "LLVM_ROOT=C:\llvm-$env:LLVM_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          python -m pip install --disable-pip-version-check ninja pillow numpy
+          cmake "-DPACKAGES=pillow numpy" "-DREQUIREMENTS=$RUNNER_TEMP/packages.txt" -P cmake/ScfaTools.cmake
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
+            --requirement "$RUNNER_TEMP/packages.txt"
 
-      # The FAF Lua fixes (scfa-lua.nx2) aren't shipped to FAF, so the build uses the tag's own data and nothing else.
+      - name: Install LLVM and choose MSVC
+        shell: pwsh
+        env:
+          LLVM_VERSION: ${{ steps.tools.outputs.windows-llvm }}
+          LLVM_SHA256: ${{ steps.tools.outputs.windows-llvm-sha256 }}
+          MSVC_VERSION: ${{ steps.tools.outputs.windows-msvc }}
+        run: |
+          $file = & ./.github/actions/windows-build/get-llvm.ps1
+          $archive = (Resolve-Path $file).Path
+          New-Item -ItemType Directory -Force C:\llvm-unpack | Out-Null
+          # It is packed with a window that CMake's own zstd does not take.
+          zstd -d --long=31 $archive -o C:\llvm.tar
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -E chdir C:\llvm-unpack cmake -E tar xf C:\llvm.tar
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item C:\llvm.tar
+          $folder = "C:\llvm-$env:LLVM_VERSION"
+          Move-Item (Get-ChildItem C:\llvm-unpack | Select-Object -First 1).FullName $folder
+          & "$folder\bin\clang-cl.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "LLVM_ROOT=$folder" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $roots = & $vswhere -products * -property installationPath
+          $found = $roots | ForEach-Object { Get-ChildItem -Directory "$_\VC\Tools\MSVC\$env:MSVC_VERSION*" -ErrorAction Ignore } |
+            Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          if (-not $found) { throw "No Visual Studio here has MSVC $env:MSVC_VERSION" }
+          "VCToolsInstallDir=$($found.FullName)\" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Output "MSVC $($found.FullName)"
+
+      # With the command and the settings of upstream's release, so that FAF gets the engine that was tested there. The
+      # package also has files that FAF doesn't get, such as FAF Lua fixes (scfa-lua.nx2): only its exe is used.
       - name: Build the 64-bit engine
         shell: pwsh
         run: |
-          cmake --preset clang-x64-release "-DSCFA_EXPECT_VERSION=$env:TAG" -DSCFA_UI_TEXTURES=ON
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build --preset clang-x64-release --target scfa_main
+          ./scfa.cmd package game --target windows-x64 --processor x86-64 --version $env:VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Name it ForgedAlliance.exe
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          cp build/clang-x64-release/src/main_x64.exe "$RUNNER_TEMP/out/ForgedAlliance.exe"
+          unzip -p "tmp/release/scfa-engine-$VERSION-x64.zip" main_x64.exe > "$RUNNER_TEMP/out/ForgedAlliance.exe"
           built=$(sha256sum "$RUNNER_TEMP/out/ForgedAlliance.exe" | cut -d' ' -f1)
-          upstream=$(grep ' main_x64.exe$' "$RUNNER_TEMP/upstream/SHA256SUMS.txt" | cut -d' ' -f1 || true)
+          upstream=$(grep ' \*\?main_x64.exe$' "$RUNNER_TEMP/upstream/SHA256SUMS.txt" 2>/dev/null | cut -d' ' -f1 || true)
           echo "BUILT_SHA256=$built" >> "$GITHUB_ENV"
           {
             echo "### $TAG for $MOD_NAME"
@@ -142,7 +196,7 @@ jobs:
             echo "| Built here | \`$built\` |"
             echo "| Upstream release's main_x64.exe | \`${upstream:-not listed}\` |"
             echo ""
-            echo "FAF game versions: \`$FAF_GAME_VERSIONS\`"
+            echo "FAF game versions: \`${FAF_GAME_VERSIONS:-}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload to FAF
