@@ -139,8 +139,13 @@ jobs:
         with:
           python-version: ${{ steps.tools.outputs.python }}
 
+      # Tags up to 2026.12.006 need them for the interface's textures; since then the game draws those itself.
       - name: Install the Python packages
         run: |
+          if ! grep -q '^scfa_tool(ALL pillow ' cmake/settings/tools.cmake; then
+            echo "$TAG needs no Python packages"
+            exit 0
+          fi
           cmake "-DPACKAGES=pillow numpy" "-DREQUIREMENTS=$RUNNER_TEMP/packages.txt" -P cmake/ScfaTools.cmake
           python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
             --requirement "$RUNNER_TEMP/packages.txt"
